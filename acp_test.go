@@ -1583,3 +1583,358 @@ func TestStreamCouldBeErrorBannerQuotaColon(t *testing.T) {
 		t.Fatal("ordinary prose should still stream")
 	}
 }
+
+// setupScriptedUsageACP runs a stub agy acp whose per-prompt usage_update notifications and
+// prompt result usage are read line-by-line from ACP_USAGE_PLAN. Each line has the format:
+//
+//	updates=<used:size,used:size,...>|input=<int>|cached=<int>
+func setupScriptedUsageACP(t *testing.T, planLines []string) (pluginConfig, string, string) {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("stub agy acp is a shell script")
+	}
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "agy")
+	script := `#!/bin/sh
+if [ "$1" != "acp" ]; then
+  exit 1
+fi
+session_n=0
+turn_n=0
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  method=$(printf '%s' "$line" | sed -n 's/.*"method":"\([^"]*\)".*/\1/p')
+  case "$method" in
+    initialize)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1}}\n' "$id"
+      ;;
+    session/new)
+      session_n=$((session_n + 1))
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"sess-%s","configOptions":[{"id":"model","category":"model","options":[{"value":"gemini-4-neon","name":"Gemini 4 Neon"}]}],"models":{"availableModels":[{"modelId":"gemini-4-neon","name":"Gemini 4 Neon"}]}}}\n' "$id" "$session_n"
+      ;;
+    session/set_model)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
+      ;;
+    session/prompt)
+      turn_n=$((turn_n + 1))
+      printf '%s\n' "$line" >> "$ACP_PROMPT_LOG"
+      sid=$(printf '%s' "$line" | sed -n 's/.*"sessionId":"\([^"]*\)".*/\1/p')
+      spec=$(sed -n "${turn_n}p" "$ACP_USAGE_PLAN")
+      updates=$(printf '%s' "$spec" | sed -n 's/^updates=\([^|]*\)|.*/\1/p')
+      in_tok=$(printf '%s' "$spec" | sed -n 's/.*|input=\([0-9]*\)|.*/\1/p')
+      cache_tok=$(printf '%s' "$spec" | sed -n 's/.*|cached=\([0-9]*\)$/\1/p')
+      [ -z "$in_tok" ] && in_tok=10
+      [ -z "$cache_tok" ] && cache_tok=0
+      if [ -n "$updates" ]; then
+        old_ifs="$IFS"
+        IFS=','
+        for pair in $updates; do
+          used="${pair%%:*}"
+          size="${pair##*:}"
+          printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"usage_update","used":%s,"size":%s}}}\n' "$sid" "$used" "$size"
+        done
+        IFS="$old_ifs"
+      fi
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"reply (%s)"}}}}\n' "$sid" "$sid"
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn","usage":{"inputTokens":%s,"outputTokens":4,"cachedReadTokens":%s,"thoughtTokens":0}}}\n' "$id" "$in_tok" "$cache_tok"
+      ;;
+    session/close)
+      sid=$(printf '%s' "$line" | sed -n 's/.*"sessionId":"\([^"]*\)".*/\1/p')
+      printf '%s\n' "$sid" >> "$ACP_CLOSE_LOG"
+      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
+      ;;
+  esac
+done
+`
+	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	planFile := filepath.Join(dir, "usage.plan")
+	if err := os.WriteFile(planFile, []byte(strings.Join(planLines, "\n")+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	promptLog := filepath.Join(dir, "prompts.log")
+	closeLog := filepath.Join(dir, "closes.log")
+	t.Setenv("ACP_USAGE_PLAN", planFile)
+	t.Setenv("ACP_PROMPT_LOG", promptLog)
+	t.Setenv("ACP_CLOSE_LOG", closeLog)
+
+	cfg := defaultConfig()
+	cfg.BinaryPath = bin
+	cfg.Mode = modeACP
+	cfg.Workdir = dir
+	resetACPQuiesceForTest()
+	setConfig(cfg)
+	t.Cleanup(func() {
+		closeAllACP()
+		resetACPQuiesceForTest()
+		setConfig(defaultConfig())
+	})
+	return cfg, promptLog, closeLog
+}
+
+func runToolTurn(t *testing.T, authMeta map[string]any, msgs []map[string]any) string {
+	t.Helper()
+	payload, err := json.Marshal(map[string]any{
+		"model":    "agy/gemini-4-neon",
+		"messages": msgs,
+		"tools": []map[string]any{
+			{"type": "function", "function": map[string]any{"name": "shell", "parameters": map[string]any{"type": "object"}}},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := executeNonStream(rpcExecutorRequest{
+		Model:        "agy/gemini-4-neon",
+		AuthMetadata: authMeta,
+		Payload:      payload,
+	})
+	if err != nil {
+		t.Fatalf("turn failed: %v", err)
+	}
+	var body map[string]any
+	if err := json.Unmarshal(resp.Payload, &body); err != nil {
+		t.Fatal(err)
+	}
+	return body["choices"].([]any)[0].(map[string]any)["message"].(map[string]any)["content"].(string)
+}
+
+func waitForCloseLog(t *testing.T, closeLog, wantSessionID string) {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		raw, _ := os.ReadFile(closeLog)
+		for _, line := range strings.Fields(string(raw)) {
+			if line == wantSessionID {
+				return
+			}
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	raw, _ := os.ReadFile(closeLog)
+	t.Fatalf("expected session/close for %q in %q", wantSessionID, string(raw))
+}
+
+func TestACPSessionRecyclesOnMaxTurns(t *testing.T) {
+	useTempModelCache(t)
+	cfg, promptLog, closeLog := setupScriptedUsageACP(t, []string{
+		"updates=5000:1000000|input=5000|cached=0",
+		"updates=7000:1000000|input=2000|cached=5000",
+		"updates=9000:1000000|input=9000|cached=0",
+	})
+	cfg.ACPSessionMaxTurns = 2
+	cfg.ACPSessionMaxContextTokens = 0
+	setConfig(cfg)
+	acctHome := t.TempDir()
+	signInAccount(t, acctHome, "acp@example.com")
+	authMeta := map[string]any{"type": providerID, "home": acctHome}
+
+	msgs := []map[string]any{{"role": "user", "content": "turn 1"}}
+	r1 := runToolTurn(t, authMeta, msgs)
+	msgs = append(msgs, map[string]any{"role": "assistant", "content": r1}, map[string]any{"role": "user", "content": "turn 2"})
+	r2 := runToolTurn(t, authMeta, msgs)
+	if r2 != r1 {
+		t.Fatalf("turn 2 should reuse session (%q), got %q", r1, r2)
+	}
+	msgs = append(msgs, map[string]any{"role": "assistant", "content": r2}, map[string]any{"role": "user", "content": "turn 3"})
+	r3 := runToolTurn(t, authMeta, msgs)
+	if r3 == r2 {
+		t.Fatalf("turn 3 should open a fresh session after max_turns=2, still got %q", r3)
+	}
+	raw, _ := os.ReadFile(promptLog)
+	lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
+	if len(lines) != 3 {
+		t.Fatalf("expected 3 prompts, got %d", len(lines))
+	}
+	if strings.Contains(lines[1], "[SYSTEM INSTRUCTION: CLIENT-SIDE TOOL CALLING]") {
+		t.Fatalf("turn 2 should be a follow-up without full tool contract")
+	}
+	if !strings.Contains(lines[2], "[SYSTEM INSTRUCTION: CLIENT-SIDE TOOL CALLING]") {
+		t.Fatalf("turn 3 fresh session must re-inject the tool contract, got: %s", lines[2])
+	}
+	waitForCloseLog(t, closeLog, "sess-2")
+}
+
+func TestACPSessionRecyclesOnUsageUpdateCompactionDrop(t *testing.T) {
+	useTempModelCache(t)
+	cfg, promptLog, closeLog := setupScriptedUsageACP(t, []string{
+		"updates=60000:1000000|input=60000|cached=0",
+		"updates=18000:1000000|input=18000|cached=0",
+		"updates=62000:1000000|input=62000|cached=0",
+	})
+	cfg.ACPSessionMaxTurns = 0
+	cfg.ACPSessionMaxContextTokens = 0
+	setConfig(cfg)
+	acctHome := t.TempDir()
+	signInAccount(t, acctHome, "acp@example.com")
+	authMeta := map[string]any{"type": providerID, "home": acctHome}
+
+	msgs := []map[string]any{{"role": "user", "content": "turn 1"}}
+	r1 := runToolTurn(t, authMeta, msgs)
+	msgs = append(msgs, map[string]any{"role": "assistant", "content": r1}, map[string]any{"role": "user", "content": "turn 2"})
+	r2 := runToolTurn(t, authMeta, msgs)
+	if r2 != r1 {
+		t.Fatalf("turn 2 should reuse session (%q), got %q", r1, r2)
+	}
+	msgs = append(msgs, map[string]any{"role": "assistant", "content": r2}, map[string]any{"role": "user", "content": "turn 3"})
+	r3 := runToolTurn(t, authMeta, msgs)
+	if r3 == r2 {
+		t.Fatalf("turn 3 must open a fresh session after compaction drop (60k -> 18k), still got %q", r3)
+	}
+	raw, _ := os.ReadFile(promptLog)
+	lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
+	if !strings.Contains(lines[2], "[SYSTEM INSTRUCTION: CLIENT-SIDE TOOL CALLING]") {
+		t.Fatalf("turn 3 must re-inject tool contract after compaction recycle")
+	}
+	waitForCloseLog(t, closeLog, "sess-2")
+}
+
+func TestACPSessionRecyclesOnMidTurnCompactionDrop(t *testing.T) {
+	useTempModelCache(t)
+	cfg, _, _ := setupScriptedUsageACP(t, []string{
+		"updates=65000:1000000,20000:1000000|input=20000|cached=0",
+		"updates=66000:1000000|input=66000|cached=0",
+	})
+	cfg.ACPSessionMaxTurns = 0
+	cfg.ACPSessionMaxContextTokens = 0
+	setConfig(cfg)
+	acctHome := t.TempDir()
+	signInAccount(t, acctHome, "acp@example.com")
+	authMeta := map[string]any{"type": providerID, "home": acctHome}
+
+	msgs := []map[string]any{{"role": "user", "content": "turn 1"}}
+	r1 := runToolTurn(t, authMeta, msgs)
+	msgs = append(msgs, map[string]any{"role": "assistant", "content": r1}, map[string]any{"role": "user", "content": "turn 2"})
+	r2 := runToolTurn(t, authMeta, msgs)
+	if r2 == r1 {
+		t.Fatalf("turn 2 must open a fresh session after mid-turn compaction drop (65k -> 20k), still got %q", r2)
+	}
+}
+
+func TestACPSessionRecyclesOnMaxContextTokensAndWindowFraction(t *testing.T) {
+	t.Run("absolute_cap", func(t *testing.T) {
+		useTempModelCache(t)
+		cfg, _, _ := setupScriptedUsageACP(t, []string{
+			"updates=92000:1000000|input=92000|cached=0",
+			"updates=93000:1000000|input=93000|cached=0",
+		})
+		cfg.ACPSessionMaxTurns = 0
+		cfg.ACPSessionMaxContextTokens = 90000
+		setConfig(cfg)
+		acctHome := t.TempDir()
+		signInAccount(t, acctHome, "acp@example.com")
+		authMeta := map[string]any{"type": providerID, "home": acctHome}
+
+		msgs := []map[string]any{{"role": "user", "content": "turn 1"}}
+		r1 := runToolTurn(t, authMeta, msgs)
+		msgs = append(msgs, map[string]any{"role": "assistant", "content": r1}, map[string]any{"role": "user", "content": "turn 2"})
+		r2 := runToolTurn(t, authMeta, msgs)
+		if r2 == r1 {
+			t.Fatalf("turn 2 must recycle after context_used=92000 >= 90000, still got %q", r2)
+		}
+	})
+
+	t.Run("smaller_window_75pct", func(t *testing.T) {
+		useTempModelCache(t)
+		cfg, _, _ := setupScriptedUsageACP(t, []string{
+			"updates=38000:50000|input=38000|cached=0",
+			"updates=39000:50000|input=39000|cached=0",
+		})
+		cfg.ACPSessionMaxTurns = 0
+		cfg.ACPSessionMaxContextTokens = 90000
+		setConfig(cfg)
+		acctHome := t.TempDir()
+		signInAccount(t, acctHome, "acp@example.com")
+		authMeta := map[string]any{"type": providerID, "home": acctHome}
+
+		msgs := []map[string]any{{"role": "user", "content": "turn 1"}}
+		r1 := runToolTurn(t, authMeta, msgs)
+		msgs = append(msgs, map[string]any{"role": "assistant", "content": r1}, map[string]any{"role": "user", "content": "turn 2"})
+		r2 := runToolTurn(t, authMeta, msgs)
+		if r2 == r1 {
+			t.Fatalf("turn 2 must recycle at 75%% of 50k window (38k >= 37.5k), still got %q", r2)
+		}
+	})
+
+	t.Run("staged_without_usage_update_does_not_false_positive", func(t *testing.T) {
+		useTempModelCache(t)
+		// Turn 1 is staged (no usage_update, high combined prompt usage across read_file hops).
+		// Turn 2 is an inline follow-up with lower single-call usage; must NOT be misclassified as compaction.
+		cfg, _, _ := setupScriptedUsageACP(t, []string{
+			"updates=|input=120000|cached=0",
+			"updates=|input=30000|cached=0",
+			"updates=|input=35000|cached=0",
+		})
+		cfg.MaxPromptBytes = 16384
+		cfg.ACPSessionMaxTurns = 0
+		cfg.ACPSessionMaxContextTokens = 90000
+		setConfig(cfg)
+		acctHome := t.TempDir()
+		signInAccount(t, acctHome, "acp@example.com")
+		authMeta := map[string]any{"type": providerID, "home": acctHome}
+
+		msgs := []map[string]any{{"role": "user", "content": strings.Repeat("a", 20000)}}
+		r1 := runToolTurn(t, authMeta, msgs)
+		msgs = append(msgs, map[string]any{"role": "assistant", "content": r1}, map[string]any{"role": "user", "content": "short follow up"})
+		r2 := runToolTurn(t, authMeta, msgs)
+		if r2 != r1 {
+			t.Fatalf("turn 2 should still reuse %q after staged turn 1 without usage_update, got %q", r1, r2)
+		}
+		msgs = append(msgs, map[string]any{"role": "assistant", "content": r2}, map[string]any{"role": "user", "content": "third turn"})
+		r3 := runToolTurn(t, authMeta, msgs)
+		if r3 != r2 {
+			t.Fatalf("turn 3 should still reuse %q (no false compaction drop), got %q", r2, r3)
+		}
+	})
+}
+
+func TestACPSessionRecyclesCachedOnLookupAndCompactedEmptyReply(t *testing.T) {
+	setupFakeACP(t)
+	cfg := currentConfig()
+	cfg.Workdir = t.TempDir()
+	cfg.ACPSessionMaxTurns = 10
+	opts := agyOptions{NativeModel: "gemini-4-neon"}
+	t.Cleanup(dropAllConvs)
+
+	turn1, err := decodeChatRequest([]byte(`{"model":"agy/gemini-4-neon","messages":[{"role":"user","content":"start"}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	buf := &syncBuf{}
+	client := &acpClient{dead: make(chan struct{}), in: buf, pending: map[int64]chan acpReply{}}
+	conv := &acpConv{client: client, sessionID: "sess-lowered", turns: 5}
+	(&acpPlan{scope: convScope(cfg, opts), messages: turn1.Messages, chatReq: turn1, opts: opts, cfg: cfg}).retainConv(conv, "answer", nil, false)
+
+	// Lower max turns below conv.turns before lookup: planACP must close it and open a fresh session.
+	cfg.ACPSessionMaxTurns = 3
+	plan2, err := planACP(rpcExecutorRequest{
+		Model: "agy/gemini-4-neon",
+		Payload: []byte(`{"model":"agy/gemini-4-neon","messages":[
+			{"role":"user","content":"start"},
+			{"role":"assistant","content":"answer"},
+			{"role":"user","content":"next"}
+		]}`),
+	}, opts, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer plan2.release()
+	if plan2.reuse != nil {
+		t.Fatal("cached session exceeding lowered max_turns must not be reused")
+	}
+	waitForClose(t, buf, "sess-lowered")
+
+	// A compacted session ending with an empty reply must be closed instead of kept under retryKey.
+	buf2 := &syncBuf{}
+	client2 := &acpClient{dead: make(chan struct{}), in: buf2, pending: map[int64]chan acpReply{}}
+	compactedConv := &acpConv{client: client2, sessionID: "sess-compacted-empty", turns: 2, compacted: true}
+	plan2.retainConv(compactedConv, "", nil, false)
+	waitForClose(t, buf2, "sess-compacted-empty")
+	acpConvs.Lock()
+	left := len(acpConvs.m)
+	acpConvs.Unlock()
+	if left != 0 {
+		t.Fatalf("compacted empty-reply session was kept in cache (%d entries)", left)
+	}
+}

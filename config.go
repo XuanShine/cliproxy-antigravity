@@ -42,9 +42,11 @@ type pluginConfig struct {
 	// ACPSessionIdleTTL keeps an idle mode: acp session of a request that declared tools
 	// (an agent loop) for this long; ACPOneShotSessionTTL applies to tool-less turns, which
 	// are usually single prompts. ACPSessionCacheSize caps the stored sessions.
-	ACPSessionIdleTTL    time.Duration
-	ACPOneShotSessionTTL time.Duration
-	ACPSessionCacheSize  int
+	ACPSessionIdleTTL          time.Duration
+	ACPOneShotSessionTTL       time.Duration
+	ACPSessionCacheSize        int
+	ACPSessionMaxTurns         int
+	ACPSessionMaxContextTokens int
 	// AccountHome is the HOME given to agy for the account selected by CLIProxyAPI.
 	// It comes from the "home" field of the agy auth file, never from the plugin YAML.
 	AccountHome string
@@ -57,13 +59,15 @@ func defaultConfig() pluginConfig {
 		LimitsTracking:        true,
 		LimitsRefreshInterval: "1m",
 
-		MaxPromptBytes:          defaultMaxPromptBytes,
-		MaxPromptAction:         promptActionStage,
-		StreamKeepaliveInterval: defaultStreamKeepalive,
-		Mode:                    modePrint,
-		ACPSessionIdleTTL:       defaultACPSessionIdleTTL,
-		ACPOneShotSessionTTL:    defaultACPSessionIdleTTL,
-		ACPSessionCacheSize:     defaultACPSessionCacheSize,
+		MaxPromptBytes:             defaultMaxPromptBytes,
+		MaxPromptAction:            promptActionStage,
+		StreamKeepaliveInterval:    defaultStreamKeepalive,
+		Mode:                       modePrint,
+		ACPSessionIdleTTL:          defaultACPSessionIdleTTL,
+		ACPOneShotSessionTTL:       defaultACPSessionIdleTTL,
+		ACPSessionCacheSize:        defaultACPSessionCacheSize,
+		ACPSessionMaxTurns:         defaultACPSessionMaxTurns,
+		ACPSessionMaxContextTokens: defaultACPSessionMaxContextTokens,
 	}
 }
 
@@ -77,12 +81,15 @@ const (
 	defaultStreamKeepalive = "15s"
 	minStreamKeepalive     = 15 * time.Second
 	// The previous fixed ACP session reuse values, kept as defaults.
-	defaultACPSessionIdleTTL   = 30 * time.Minute
-	defaultACPSessionCacheSize = 256
-	minACPSessionTTL           = 10 * time.Second
-	maxACPSessionTTL           = 168 * time.Hour
-	minACPSessionCacheSize     = 16
-	maxACPSessionCacheSize     = 10000
+	defaultACPSessionIdleTTL          = 30 * time.Minute
+	defaultACPSessionCacheSize        = 256
+	minACPSessionTTL                  = 10 * time.Second
+	maxACPSessionTTL                  = 168 * time.Hour
+	minACPSessionCacheSize            = 16
+	maxACPSessionCacheSize            = 10000
+	defaultACPSessionMaxTurns         = 20
+	defaultACPSessionMaxContextTokens = 180000
+	minACPSessionMaxContextTokens     = 1000
 )
 
 // acpSettingsChanged reports a change that running resident agy processes cannot pick up.
@@ -505,6 +512,18 @@ func parsePluginConfig(raw []byte) (pluginConfig, error) {
 				return pluginConfig{}, fmt.Errorf("line %d: invalid acp_session_cache_size %q: must be an integer from 16 to 10000", lineNo+1, value)
 			}
 			cfg.ACPSessionCacheSize = parsed
+		case "acp_session_max_turns":
+			parsed, err := strconv.Atoi(value)
+			if err != nil || parsed < 0 {
+				return pluginConfig{}, fmt.Errorf("line %d: acp_session_max_turns must be a non-negative integer (0 = disabled)", lineNo+1)
+			}
+			cfg.ACPSessionMaxTurns = parsed
+		case "acp_session_max_context_tokens":
+			parsed, err := strconv.Atoi(value)
+			if err != nil || (parsed != 0 && parsed < minACPSessionMaxContextTokens) {
+				return pluginConfig{}, fmt.Errorf("line %d: invalid acp_session_max_context_tokens %q: must be 0 (disabled) or an integer >= %d", lineNo+1, value, minACPSessionMaxContextTokens)
+			}
+			cfg.ACPSessionMaxContextTokens = parsed
 		case "accounts_dir":
 			cleaned, err := validateWorkdir(value)
 			if err != nil {

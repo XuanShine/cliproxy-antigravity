@@ -380,3 +380,38 @@ func TestACPSettingsChangedRetryOverridePresence(t *testing.T) {
 		t.Fatal("model_api_max_retries: 0 -> omitted must retire resident workers")
 	}
 }
+
+func TestParseACPSessionRecycleSettings(t *testing.T) {
+	def := defaultConfig()
+	if def.ACPSessionMaxTurns != defaultACPSessionMaxTurns || def.ACPSessionMaxContextTokens != defaultACPSessionMaxContextTokens {
+		t.Fatalf("unexpected defaults: max_turns=%d max_context_tokens=%d", def.ACPSessionMaxTurns, def.ACPSessionMaxContextTokens)
+	}
+	cfg, err := parsePluginConfig([]byte("acp_session_max_turns: 12\nacp_session_max_context_tokens: 64000\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.ACPSessionMaxTurns != 12 || cfg.ACPSessionMaxContextTokens != 64000 {
+		t.Fatalf("parsed max_turns=%d max_context_tokens=%d", cfg.ACPSessionMaxTurns, cfg.ACPSessionMaxContextTokens)
+	}
+	disabled, err := parsePluginConfig([]byte("acp_session_max_turns: 0\nacp_session_max_context_tokens: 0\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if disabled.ACPSessionMaxTurns != 0 || disabled.ACPSessionMaxContextTokens != 0 {
+		t.Fatalf("expected 0 to disable, got %d %d", disabled.ACPSessionMaxTurns, disabled.ACPSessionMaxContextTokens)
+	}
+	if acpSettingsChanged(def, cfg) {
+		t.Fatal("changing session recycle limits must apply dynamically without retiring residents")
+	}
+	for _, bad := range []string{
+		"acp_session_max_turns: -1",
+		"acp_session_max_turns: lots",
+		"acp_session_max_context_tokens: -1",
+		"acp_session_max_context_tokens: 500",
+		"acp_session_max_context_tokens: big",
+	} {
+		if _, err := parsePluginConfig([]byte(bad + "\n")); err == nil {
+			t.Fatalf("%q accepted", bad)
+		}
+	}
+}

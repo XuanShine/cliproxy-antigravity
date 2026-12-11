@@ -25,6 +25,16 @@ type acpConv struct {
 	// idleTTL is how long the session may sit unused before it is closed; retainConv sets it from
 	// acp_session_idle_ttl (requests with tools) or acp_oneshot_session_ttl (tool-less turns).
 	idleTTL time.Duration
+	// turns counts completed session/prompt turns served on this ACP session.
+	turns int
+	// contextUsed and contextSize hold the latest context occupancy reported by agy acp
+	// (from usage_update, falling back to non-staged prompt inputTokens+cachedReadTokens).
+	// peakContextUsed tracks the session's high-water mark so a sharp drop flags silent
+	// upstream compaction that erased turn 1's tool contract and system prompt.
+	contextUsed     int
+	contextSize     int
+	peakContextUsed int
+	compacted       bool
 }
 
 func (c *acpConv) ttl() time.Duration {
@@ -174,20 +184,24 @@ type acpPlan struct {
 	debug     string
 	mediaRefs []string
 	// staged lists the prompt files written for this request; stagedBytes is the size of the latest.
-	staged      []string
-	stagedBytes int
+	staged       []string
+	stagedBytes  int
+	fullStaged   bool
+	followStaged bool
 }
 
 func (p *acpPlan) ensureFull() ([]acpPromptBlock, error) {
 	if p.hasFull {
 		return p.full, nil
 	}
+	before := len(p.staged)
 	full, paths, err := buildACPBlocks(p)
 	if err != nil {
 		return nil, err
 	}
 	p.full = full
 	p.hasFull = true
+	p.fullStaged = len(p.staged) > before
 	p.mediaRefs = append(p.mediaRefs, paths...)
 	return p.full, nil
 }
@@ -273,15 +287,25 @@ func planACP(req rpcExecutorRequest, opts agyOptions, cfg pluginConfig) (*acpPla
 	// sent again in case agy never read them (for example a staged file that has since been removed).
 	rkey := retryKey(plan.scope, plan.tools, chatReq.Messages)
 	if conv := takeConv(rkey); conv != nil {
-		convDebug(plan.debug, map[string]any{"event": "lookup-retry", "key": rkey[:12], "hit": true, "n": len(chatReq.Messages), "src": req.SourceFormat})
-		if err := plan.planFollowUp(conv, last, emptyRetryNote); err != nil {
-			restoreConv(rkey, conv)
-			return nil, err
+		if reason := plan.recycleReason(conv); reason != "" {
+			plan.recycleConv(conv, "lookup-retry", reason)
+		} else {
+			convDebug(plan.debug, map[string]any{"event": "lookup-retry", "key": rkey[:12], "hit": true, "n": len(chatReq.Messages), "src": req.SourceFormat})
+			if err := plan.planFollowUp(conv, last, emptyRetryNote); err != nil {
+				restoreConv(rkey, conv)
+				return nil, err
+			}
+			return plan, nil
 		}
-		return plan, nil
 	}
 	key := convKey(plan.scope, plan.tools, chatReq.Messages[:last+1])
 	conv := takeConv(key)
+	if conv != nil {
+		if reason := plan.recycleReason(conv); reason != "" {
+			plan.recycleConv(conv, "lookup", reason)
+			conv = nil
+		}
+	}
 	convDebug(plan.debug, map[string]any{"event": "lookup", "key": key[:12], "hit": conv != nil, "n": len(chatReq.Messages),
 		"tools": len(chatReq.Tools), "scope": plan.scope, "src": req.SourceFormat, "msgs": describeMessages(chatReq.Messages[:last+1])})
 	if conv != nil {
@@ -302,6 +326,7 @@ const emptyRetryNote = "[The previous attempt at this turn ended without a reply
 
 // planFollowUp continues conv with only the messages after index last, prefixed by note.
 func (p *acpPlan) planFollowUp(conv *acpConv, last int, note string) error {
+	before := len(p.staged)
 	var attachments []acpPromptBlock
 	text, err := buildFollowUpPrompt(p.messages[last+1:], len(p.tools) > 0, p.cfg.Workdir, &attachments)
 	if err == nil {
@@ -313,8 +338,47 @@ func (p *acpPlan) planFollowUp(conv *acpConv, last int, note string) error {
 	}
 	p.reuse = conv
 	p.follow = append([]acpPromptBlock{{"type": "text", "text": text}}, attachments...)
+	p.followStaged = len(p.staged) > before
 	p.mediaRefs = append(p.mediaRefs, mediaPathsFromBlocks(attachments)...)
 	return nil
+}
+
+// recycleReason reports why conv should be closed instead of reused on another turn, so the
+// next request opens a fresh session and re-injects the full tool contract and system prompt.
+func (p *acpPlan) recycleReason(conv *acpConv) string {
+	if conv == nil {
+		return ""
+	}
+	if conv.compacted {
+		return "compacted"
+	}
+	if p.cfg.ACPSessionMaxTurns > 0 && conv.turns >= p.cfg.ACPSessionMaxTurns {
+		return "max_turns"
+	}
+	if p.cfg.ACPSessionMaxContextTokens > 0 && conv.contextUsed > 0 {
+		limit := p.cfg.ACPSessionMaxContextTokens
+		if conv.contextSize > 0 {
+			if windowLimit := conv.contextSize * 3 / 4; windowLimit > 0 && windowLimit < limit {
+				limit = windowLimit
+			}
+		}
+		if conv.contextUsed >= limit {
+			return "max_context_tokens"
+		}
+	}
+	return ""
+}
+
+func (p *acpPlan) recycleConv(conv *acpConv, where, reason string) {
+	log.Printf("cliproxy-antigravity: recycling acp session (%s, reason=%s, turns=%d, context_used=%d, peak=%d, context_size=%d, tools=%d, model=%s)",
+		where, reason, conv.turns, conv.contextUsed, conv.peakContextUsed, conv.contextSize, len(p.tools), p.opts.NativeModel)
+	convDebug(p.debug, map[string]any{
+		"event": "recycle", "where": where, "reason": reason,
+		"turns": conv.turns, "context_used": conv.contextUsed,
+		"peak_context_used": conv.peakContextUsed, "context_size": conv.contextSize,
+		"tools": len(p.tools),
+	})
+	closeConvs([]*acpConv{conv})
 }
 
 // retryKey fingerprints a whole submitted transcript for a session kept after an empty reply. The
@@ -332,6 +396,10 @@ func (p *acpPlan) retainConv(conv *acpConv, reply string, toolCalls []openAITool
 		conv.idleTTL = p.cfg.ACPOneShotSessionTTL
 	} else {
 		conv.idleTTL = p.cfg.ACPSessionIdleTTL
+	}
+	if reason := p.recycleReason(conv); reason != "" {
+		p.recycleConv(conv, "retain", reason)
+		return
 	}
 	if !isToolCall && strings.TrimSpace(reply) == "" {
 		// Closing the session would make the client's retry replay the whole history. Keep it for an

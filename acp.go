@@ -32,6 +32,11 @@ const (
 	acpStderrTailBytes  = 4096
 	acpCancelGrace      = 3 * time.Second
 	acpPermissionCancel = "cancelled"
+	// Silent upstream compaction detection: if a session's reported context usage drops below
+	// 70% of a peak of at least 20,000 tokens, agy summarized earlier turns (removing turn 1's
+	// client-side tool contract and system prompt), so the session must not be reused.
+	acpCompactionMinPeakTokens    = 20000
+	acpCompactionDropThresholdPct = 70
 )
 
 type acpRPCError struct {
@@ -59,6 +64,8 @@ type acpUpdate struct {
 	Kind    string
 	Text    string
 	Content json.RawMessage
+	Used    int
+	Size    int
 }
 
 type acpWriteReq struct {
@@ -716,6 +723,8 @@ func (c *acpClient) dispatch(msg acpMessage) {
 			Update    struct {
 				Kind    string          `json:"sessionUpdate"`
 				Content json.RawMessage `json:"content"`
+				Used    int             `json:"used"`
+				Size    int             `json:"size"`
 			} `json:"update"`
 		}
 		if json.Unmarshal(msg.Params, &p) != nil {
@@ -727,7 +736,7 @@ func (c *acpClient) dispatch(msg acpMessage) {
 		if sink == nil {
 			return
 		}
-		u := acpUpdate{Kind: p.Update.Kind, Content: p.Update.Content}
+		u := acpUpdate{Kind: p.Update.Kind, Content: p.Update.Content, Used: p.Update.Used, Size: p.Update.Size}
 		var block struct {
 			Type string `json:"type"`
 			Text string `json:"text"`
@@ -1119,15 +1128,17 @@ func runACP(parentCtx context.Context, cfg pluginConfig, opts agyOptions, plan *
 	}
 	var blocks []acpPromptBlock
 	var reuse *acpConv
+	staged := false
 	if plan.reuse != nil {
-		blocks, reuse = plan.follow, plan.reuse
+		blocks, reuse, staged = plan.follow, plan.reuse, plan.followStaged
 	} else {
 		var err error
 		if blocks, err = plan.ensureFull(); err != nil {
 			return agyResult{}, nil, err
 		}
+		staged = plan.fullStaged
 	}
-	result, conv, err, retryable := runACPOnce(ctx, cfg, opts, blocks, wrapped, onPromptStart, reuse)
+	result, conv, err, retryable := runACPOnce(ctx, cfg, opts, blocks, wrapped, onPromptStart, reuse, staged)
 	// A reused session that is gone (agy restarted, session evicted) is replayed in full, as is a
 	// fresh session whose resident died; both only before any chunk reached the client.
 	var violation *structuredTOSError
@@ -1136,7 +1147,7 @@ func runACP(parentCtx context.Context, cfg pluginConfig, opts agyOptions, plan *
 		if fullErr != nil {
 			return agyResult{}, nil, fullErr
 		}
-		result, conv, err, _ = runACPOnce(ctx, cfg, opts, full, wrapped, onPromptStart, nil)
+		result, conv, err, _ = runACPOnce(ctx, cfg, opts, full, wrapped, onPromptStart, nil, plan.fullStaged)
 	}
 	return result, conv, handleTOSFailover(cfg.AccountHome, err)
 }
@@ -1146,13 +1157,44 @@ func sessionGone(err error) bool {
 	return strings.Contains(msg, "session") && (strings.Contains(msg, "not found") || strings.Contains(msg, "unknown") || strings.Contains(msg, "no such"))
 }
 
+type acpContextTracker struct {
+	used      int
+	size      int
+	peak      int
+	compacted bool
+	sawUpdate bool
+}
+
+func (t *acpContextTracker) observe(used, size int) {
+	if size > 0 {
+		t.size = size
+	}
+	if used <= 0 {
+		return
+	}
+	if t.peak >= acpCompactionMinPeakTokens && int64(used)*100 < int64(t.peak)*acpCompactionDropThresholdPct {
+		t.compacted = true
+	}
+	if used > t.peak {
+		t.peak = used
+	}
+	t.used = used
+}
+
 // runACPOnce runs one turn on reuse's session, or a fresh one. A successful turn leaves the session
 // open for the caller to retain; retryable=true only when the resident died under the request.
-func runACPOnce(ctx context.Context, cfg pluginConfig, opts agyOptions, blocks []acpPromptBlock, onUpdate func(acpUpdate) error, onPromptStart func(), reuse *acpConv) (agyResult, *acpConv, error, bool) {
+func runACPOnce(ctx context.Context, cfg pluginConfig, opts agyOptions, blocks []acpPromptBlock, onUpdate func(acpUpdate) error, onPromptStart func(), reuse *acpConv, staged bool) (agyResult, *acpConv, error, bool) {
 	var c *acpClient
 	var sessionID string
+	turns := 1
+	var tracker acpContextTracker
 	if reuse != nil {
 		c, sessionID = reuse.client, reuse.sessionID
+		turns = reuse.turns + 1
+		tracker.used = reuse.contextUsed
+		tracker.size = reuse.contextSize
+		tracker.peak = reuse.peakContextUsed
+		tracker.compacted = reuse.compacted
 		if !reserveACPClient(c) {
 			return agyResult{}, nil, errors.New("resident agy of the reused session exited"), true
 		}
@@ -1184,14 +1226,22 @@ func runACPOnce(ctx context.Context, cfg pluginConfig, opts agyOptions, blocks [
 	if onPromptStart != nil {
 		onPromptStart()
 	}
-	result, err, retryable := runACPTurn(ctx, c, sessionID, sink, blocks, onUpdate)
+	result, err, retryable := runACPTurn(ctx, c, sessionID, sink, blocks, onUpdate, &tracker, staged)
 	if err != nil {
 		c.closeSession(sessionID)
 		result.ConversationID = sessionID
 		return result, nil, err, retryable
 	}
 	c.unregister(sessionID)
-	return result, &acpConv{client: c, sessionID: sessionID}, nil, false
+	return result, &acpConv{
+		client:          c,
+		sessionID:       sessionID,
+		turns:           turns,
+		contextUsed:     tracker.used,
+		contextSize:     tracker.size,
+		peakContextUsed: tracker.peak,
+		compacted:       tracker.compacted,
+	}, nil, false
 }
 
 // acpTurnResult converts a completed ACP turn into a plugin result. A leading
@@ -1210,7 +1260,7 @@ func acpTurnResult(sessionID, text string, usage agyUsage) (agyResult, error) {
 }
 
 // runACPTurn sends one prompt on an open session and streams its reply and thoughts through onUpdate.
-func runACPTurn(ctx context.Context, c *acpClient, sessionID string, sink *acpSink, blocks []acpPromptBlock, onUpdate func(acpUpdate) error) (agyResult, error, bool) {
+func runACPTurn(ctx context.Context, c *acpClient, sessionID string, sink *acpSink, blocks []acpPromptBlock, onUpdate func(acpUpdate) error, tracker *acpContextTracker, staged bool) (agyResult, error, bool) {
 	done := make(chan acpPromptOutcome, 1)
 	go func() {
 		defer func() {
@@ -1228,6 +1278,15 @@ func runACPTurn(ctx context.Context, c *acpClient, sessionID string, sink *acpSi
 	}
 	handle := func(items []acpUpdate) error {
 		for _, u := range items {
+			if u.Kind == "usage_update" {
+				if tracker != nil {
+					if u.Used > 0 {
+						tracker.sawUpdate = true
+					}
+					tracker.observe(u.Used, u.Size)
+				}
+				continue
+			}
 			if u.Text == "" || (u.Kind != "agent_message_chunk" && u.Kind != "agent_thought_chunk") {
 				continue
 			}
@@ -1281,6 +1340,9 @@ func runACPTurn(ctx context.Context, c *acpClient, sessionID string, sink *acpSi
 				return agyResult{}, pError("agy_refusal", "Antigravity refused the request", http.StatusBadRequest), false
 			}
 			usage := acpUsageToAgy(res.Usage)
+			if tracker != nil && !tracker.sawUpdate && !staged && usage.InputTokens > 0 {
+				tracker.observe(usage.InputTokens, 0)
+			}
 			result, err := acpTurnResult(sessionID, text.String(), usage)
 			noteAccountCooldownFromError(c.home, err)
 			return result, err, false
